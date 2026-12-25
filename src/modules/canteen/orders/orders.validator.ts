@@ -41,11 +41,11 @@ export const createOrderSchema = z.object({
     .number()
     .min(0, 'Total cannot be negative'),
   paymentMethod: z
-    .enum(['CASH', 'UPI', 'CARD', 'PENDING'])
-    .default('PENDING'),
+    .enum(['CASH', 'UPI', 'CARD'])
+    .default('CASH'),
   paymentStatus: z
     .enum(['PAID', 'PENDING', 'REFUNDED'])
-    .default('PENDING'),
+    .default('PAID'),
   orderStatus: z
     .enum(['NEW', 'PREPARING', 'READY_TO_SERVE', 'COMPLETED', 'CANCELLED'])
     .default('NEW'),

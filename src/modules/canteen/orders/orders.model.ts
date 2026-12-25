@@ -1,4 +1,5 @@
 import { pool, query } from '@config/db';
+import { getNextDayString } from '@utils/dateUtils';
 import { CanteenOrder, CanteenOrderItem } from '../../../types/canteen.types';
 
 /**
@@ -47,8 +48,8 @@ export class OrderModel {
       values.push(filters.table_id);
     }
     if (filters.date) {
-      conditions.push('DATE(ordered_at) = ?');
-      values.push(filters.date);
+      conditions.push('ordered_at >= ? AND ordered_at < ?');
+      values.push(`${filters.date} 00:00:00`, `${getNextDayString(filters.date)} 00:00:00`);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -123,13 +124,14 @@ export class OrderModel {
     try {
       await conn.beginTransaction();
 
-      // 1. Insert order header
+      // 1. Insert order header (set completed_at immediately when created as PAID)
+      const completedAtExpr = order.payment_status === 'PAID' ? 'NOW()' : 'NULL';
       const orderSql = `
         INSERT INTO canteen_orders 
         (id, token_number, customer_id, customer_name, customer_phone, table_id, table_name, 
          served_by, subtotal, tax_amount, service_charge, discount_amount, total_amount, 
-         payment_method, payment_status, order_status, notes, ordered_at) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`;
+         payment_method, payment_status, order_status, notes, ordered_at, completed_at) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ${completedAtExpr})`;
       
       await conn.execute(orderSql, [
         order.id,
@@ -194,9 +196,20 @@ export class OrderModel {
   }
 
   /**
-   * Update order status.
+   * Update order status (and optionally payment_status, e.g. PAID -> REFUNDED on cancel).
    */
-  static async updateStatus(id: string, status: string): Promise<void> {
+  static async updateStatus(
+    id: string,
+    status: string,
+    paymentStatus?: string,
+  ): Promise<void> {
+    if (paymentStatus) {
+      await query(
+        'UPDATE canteen_orders SET order_status = ?, payment_status = ? WHERE id = ?',
+        [status, paymentStatus, id],
+      );
+      return;
+    }
     await query(
       'UPDATE canteen_orders SET order_status = ? WHERE id = ?',
       [status, id],

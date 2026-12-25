@@ -110,7 +110,7 @@ export interface CanteenCustomer {
 
 // ─── Orders ──────────────────────────────────────────────────────────────────
 
-export type PaymentMethod = 'CASH' | 'UPI' | 'CARD' | 'PENDING';
+export type PaymentMethod = 'CASH' | 'UPI' | 'CARD';
 export type PaymentStatus = 'PAID' | 'PENDING' | 'REFUNDED';
 export type OrderStatus   = 'NEW' | 'PREPARING' | 'READY_TO_SERVE' | 'COMPLETED' | 'CANCELLED';
 

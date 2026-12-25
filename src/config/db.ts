@@ -30,6 +30,17 @@ export const pool = mysql.createPool({
   decimalNumbers:        true,           // return DECIMAL columns as JS numbers
 });
 
+// Ensure EVERY new pooled connection uses East Africa Time (EAT / +03:00),
+// not just a single startup query connection.
+pool.on('connection', (connection) => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (connection as any).query("SET time_zone = '+03:00'", (err: Error | null) => {
+    if (err) {
+      console.warn('⚠️  Failed to set session time_zone to +03:00:', err.message);
+    }
+  });
+});
+
 /**
  * Type-safe query helper using single-roundtrip query execution.
  * Avoids prepared statement roundtrip amplification on remote DB connections.
@@ -52,11 +63,6 @@ export async function verifyDatabaseConnection(): Promise<void> {
     await conn.ping();
     conn.release();
     console.log('✅  Database connection pool established (optimized for East Africa Time EAT / +03:00)');
-
-    // Ensure session timezone is East Africa Time (EAT - Uganda / Kampala)
-    try {
-      await pool.query("SET time_zone = '+03:00'");
-    } catch (_) {}
 
     // Ensure devotees table and profile columns exist
     try {
@@ -467,6 +473,32 @@ export async function verifyDatabaseConnection(): Promise<void> {
     try {
       await pool.query('ALTER TABLE canteen_menu_items MODIFY image_url TEXT DEFAULT NULL');
     } catch (_) {}
+
+    // Remove legacy 'PENDING' from canteen_orders.payment_method and default new orders to CASH / PAID
+    try {
+      const [pmCols]: any = await pool.query("SHOW COLUMNS FROM canteen_orders LIKE 'payment_method'");
+      const pmType = String(pmCols?.[0]?.Type || '');
+      if (pmType.includes("'PENDING'")) {
+        const [pendingRows]: any = await pool.query(
+          "SELECT COUNT(*) AS cnt FROM canteen_orders WHERE payment_method = 'PENDING'",
+        );
+        if (Number(pendingRows?.[0]?.cnt || 0) === 0) {
+          await pool.query(
+            "ALTER TABLE canteen_orders MODIFY payment_method ENUM('CASH','UPI','CARD') NOT NULL DEFAULT 'CASH'",
+          );
+          await pool.query(
+            "ALTER TABLE canteen_orders MODIFY payment_status ENUM('PAID','PENDING','REFUNDED') NOT NULL DEFAULT 'PAID'",
+          );
+          console.log('✅  Updated canteen_orders: removed PENDING from payment_method ENUM, defaults set to CASH / PAID');
+        } else {
+          console.warn(
+            `⚠️  Skipped removing PENDING from payment_method ENUM (${pendingRows[0].cnt} legacy rows still use PENDING)`,
+          );
+        }
+      }
+    } catch (pmErr) {
+      console.warn('Warning updating canteen_orders payment columns:', (pmErr as Error).message);
+    }
 
     // Add indexes on frequently filtered columns if not already present
     const indexQueries = [

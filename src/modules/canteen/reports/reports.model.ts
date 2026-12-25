@@ -1,5 +1,10 @@
 import { query } from '@config/db';
-import { getKampalaToday } from '@utils/dateUtils';
+import {
+  getKampalaToday,
+  getKampalaDateString,
+  getKampalaTimeString,
+  getNextDayString,
+} from '@utils/dateUtils';
 
 /**
  * Model helper queries for Canteen Analytics and Business Reports.
@@ -35,11 +40,14 @@ export class ReportsModel {
     const values: any[] = [];
 
     if (startDate && endDate) {
-      conditions.push('DATE(o.ordered_at) >= ? AND DATE(o.ordered_at) <= ?');
-      values.push(startDate, endDate);
+      conditions.push('o.ordered_at >= ? AND o.ordered_at < ?');
+      values.push(`${startDate} 00:00:00`, `${getNextDayString(endDate)} 00:00:00`);
     } else if (startDate) {
-      conditions.push('DATE(o.ordered_at) >= ?');
-      values.push(startDate);
+      conditions.push('o.ordered_at >= ?');
+      values.push(`${startDate} 00:00:00`);
+    } else if (endDate) {
+      conditions.push('o.ordered_at < ?');
+      values.push(`${getNextDayString(endDate)} 00:00:00`);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -78,15 +86,19 @@ export class ReportsModel {
       CASH: { count: 0, revenue: 0 },
       UPI: { count: 0, revenue: 0 },
       CARD: { count: 0, revenue: 0 },
+      OTHER: { count: 0, revenue: 0 },
     };
     payRows.forEach((r) => {
-      paymentMethods[r.payment_method || 'CASH'] = {
-        count: Number(r.orders_count || 0),
-        revenue: Number(r.total_revenue || 0),
-      };
+      const rawMethod = String(r.payment_method || '').toUpperCase();
+      const bucket =
+        rawMethod === 'CASH' || rawMethod === 'UPI' || rawMethod === 'CARD'
+          ? rawMethod
+          : 'OTHER';
+      paymentMethods[bucket].count += Number(r.orders_count || 0);
+      paymentMethods[bucket].revenue += Number(r.total_revenue || 0);
     });
 
-    // 3. Item-Wise Sales Breakdown
+    // 3. Item-Wise Sales Breakdown (un-limited so exports reconcile with summary KPIs)
     const itemSql = `
       SELECT 
         i.item_name,
@@ -97,27 +109,34 @@ export class ReportsModel {
       INNER JOIN canteen_orders o ON i.order_id = o.id
       ${whereClause ? whereClause + " AND o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'" : "WHERE o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'"}
       GROUP BY i.item_name
-      ORDER BY total_revenue DESC
-      LIMIT 50`;
+      ORDER BY total_revenue DESC`;
 
     const itemSales = await query<any[]>(itemSql, values);
-    const totalItemsSold = itemSales.reduce((sum, it) => sum + Number(it.quantity_sold || 0), 0);
+
+    // 3b. Un-limited total items sold (so LIMIT 50 on itemSales does not truncate the KPI)
+    const totalItemsSql = `
+      SELECT COALESCE(SUM(i.quantity), 0) AS total_items_sold
+      FROM canteen_order_items i
+      INNER JOIN canteen_orders o ON i.order_id = o.id
+      ${whereClause ? whereClause + " AND o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'" : "WHERE o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'"}`;
+    const totalItemsRows = await query<any[]>(totalItemsSql, values);
+    const totalItemsSold = Number(totalItemsRows[0]?.total_items_sold || 0);
 
     // 4. Daily Sales Timeline
     const dailySql = `
       SELECT 
-        DATE(o.ordered_at) AS sale_date,
+        DATE_FORMAT(o.ordered_at, '%Y-%m-%d') AS sale_date,
         COUNT(*) AS orders_count,
         COALESCE(SUM(o.total_amount), 0) AS daily_revenue
       FROM canteen_orders o
       ${whereClause ? whereClause + " AND o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'" : "WHERE o.payment_status = 'PAID' AND o.order_status != 'CANCELLED'"}
-      GROUP BY DATE(o.ordered_at)
+      GROUP BY DATE_FORMAT(o.ordered_at, '%Y-%m-%d')
       ORDER BY sale_date DESC
       LIMIT 30`;
 
     const dailyTrend = await query<any[]>(dailySql, values);
 
-    // 5. Orders Detailed List for Ledger
+    // 5. Orders Detailed List for Ledger (un-limited so UI & exports reconcile with summary totals)
     const ordersSql = `
       SELECT 
         o.id,
@@ -135,8 +154,7 @@ export class ReportsModel {
         o.ordered_at
       FROM canteen_orders o
       ${whereClause}
-      ORDER BY o.ordered_at DESC
-      LIMIT 500`;
+      ORDER BY o.ordered_at DESC`;
 
     const ordersList = await query<any[]>(ordersSql, values);
 
@@ -162,27 +180,30 @@ export class ReportsModel {
         unitPrice: Number(it.avg_unit_price || 0),
       })),
       dailyTrend: dailyTrend.map((d) => ({
-        date: d.sale_date ? new Date(d.sale_date).toISOString().slice(0, 10) : '',
+        date: d.sale_date ? String(d.sale_date).slice(0, 10) : '',
         ordersCount: Number(d.orders_count || 0),
         revenue: Number(d.daily_revenue || 0),
       })),
-      orders: ordersList.map((o) => ({
-        id: o.id,
-        tokenNumber: o.token_number,
-        customerName: o.customer_name || 'Walk-in Devotee',
-        customerPhone: o.customer_phone || '—',
-        tableName: o.table_name || 'Counter Token',
-        subtotal: Number(o.subtotal || 0),
-        discount: Number(o.discount_amount || 0),
-        tax: Number(o.tax_amount || 0),
-        total: Number(o.total_amount || 0),
-        paymentMethod: o.payment_method,
-        paymentStatus: o.payment_status,
-        orderStatus: o.order_status,
-        orderedAt: o.ordered_at ? new Date(o.ordered_at).toISOString() : new Date().toISOString(),
-        date: o.ordered_at ? new Date(o.ordered_at).toISOString().slice(0, 10) : '',
-        time: o.ordered_at ? new Date(o.ordered_at).toLocaleTimeString() : '',
-      })),
+      orders: ordersList.map((o) => {
+        const orderDate = o.ordered_at ? new Date(o.ordered_at) : new Date();
+        return {
+          id: o.id,
+          tokenNumber: o.token_number,
+          customerName: o.customer_name || 'Walk-in Devotee',
+          customerPhone: o.customer_phone || '—',
+          tableName: o.table_name || 'Counter Token',
+          subtotal: Number(o.subtotal || 0),
+          discount: Number(o.discount_amount || 0),
+          tax: Number(o.tax_amount || 0),
+          total: Number(o.total_amount || 0),
+          paymentMethod: o.payment_method,
+          paymentStatus: o.payment_status,
+          orderStatus: o.order_status,
+          orderedAt: orderDate.toISOString(),
+          date: getKampalaDateString(orderDate),
+          time: getKampalaTimeString(orderDate),
+        };
+      }),
     };
   }
 }

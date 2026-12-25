@@ -1,4 +1,9 @@
 import { query } from '@config/db';
+import {
+  getKampalaDateString,
+  getKampalaToday,
+  getNextDayString,
+} from '@utils/dateUtils';
 
 export interface AccountingSummary {
   totalIncome: number;
@@ -54,13 +59,19 @@ export class AccountingModel {
     let inventoryCost = 0;
     let wasteLoss = 0;
 
-    // 1. Canteen Orders Revenue
+    // 1. Canteen Orders Revenue (exclude CANCELLED orders; use indexed EAT bounds)
     try {
-      let canteenSql = "SELECT COALESCE(SUM(total_amount), 0) as total FROM canteen_orders WHERE payment_status = 'PAID'";
+      let canteenSql = "SELECT COALESCE(SUM(total_amount), 0) as total FROM canteen_orders WHERE payment_status = 'PAID' AND order_status != 'CANCELLED'";
       const canteenParams: any[] = [];
       if (startDate && endDate) {
-        canteenSql += " AND DATE(ordered_at) >= ? AND DATE(ordered_at) <= ?";
-        canteenParams.push(startDate, endDate);
+        canteenSql += " AND ordered_at >= ? AND ordered_at < ?";
+        canteenParams.push(`${startDate} 00:00:00`, `${getNextDayString(endDate)} 00:00:00`);
+      } else if (startDate) {
+        canteenSql += " AND ordered_at >= ?";
+        canteenParams.push(`${startDate} 00:00:00`);
+      } else if (endDate) {
+        canteenSql += " AND ordered_at < ?";
+        canteenParams.push(`${getNextDayString(endDate)} 00:00:00`);
       }
       const canteenRes = await query<any[]>(canteenSql, canteenParams);
       canteenRevenue = Number(canteenRes[0]?.total || 0);
@@ -209,17 +220,17 @@ export class AccountingModel {
   static async listVouchers(limit: number = 50): Promise<AccountingVoucher[]> {
     const vouchers: AccountingVoucher[] = [];
 
-    // Fetch recent canteen orders as vouchers
+    // Fetch recent canteen orders as vouchers (exclude CANCELLED; format dates in EAT)
     try {
       const canteenOrders = await query<any[]>(
-        "SELECT * FROM canteen_orders WHERE payment_status = 'PAID' ORDER BY ordered_at DESC LIMIT 20",
+        "SELECT * FROM canteen_orders WHERE payment_status = 'PAID' AND order_status != 'CANCELLED' ORDER BY ordered_at DESC LIMIT 20",
       );
       canteenOrders.forEach((o) => {
         vouchers.push({
           id: `VCH-CNT-${o.id}`,
           voucherNumber: `CNT-${o.token_number || String(o.id).slice(0, 6)}`,
           voucherType: 'SALES',
-          date: o.ordered_at ? new Date(o.ordered_at).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10),
+          date: o.ordered_at ? getKampalaDateString(new Date(o.ordered_at)) : getKampalaToday(),
           narration: `Canteen sales token #${o.token_number} - ${o.customer_name || 'Counter Devotee'}`,
           partyLedger: o.payment_method === 'CASH' ? 'Mandir Cash Desk' : 'Bank Main Operating Account',
           category: 'Canteen Prasadam',

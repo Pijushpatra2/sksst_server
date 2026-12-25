@@ -15,7 +15,7 @@ interface CreateOrderInput {
   serviceCharge: number;
   discountAmount: number;
   totalAmount: number;
-  paymentMethod: 'CASH' | 'UPI' | 'CARD' | 'PENDING';
+  paymentMethod: 'CASH' | 'UPI' | 'CARD';
   paymentStatus: 'PAID' | 'PENDING' | 'REFUNDED';
   orderStatus: 'NEW' | 'PREPARING' | 'READY_TO_SERVE' | 'COMPLETED' | 'CANCELLED';
   notes?: string | null;
@@ -41,16 +41,8 @@ export class OrderService {
     table_id?: string;
     date?: string;
   }) {
-    const orders = await OrderModel.listFiltered(filters);
-    return Promise.all(
-      orders.map(async (order) => {
-        const items = await OrderModel.findItemsByOrderId(order.id);
-        return {
-          ...order,
-          items,
-        };
-      })
-    );
+    // OrderModel.listFiltered already fetches and attaches line items in one batch query.
+    return OrderModel.listFiltered(filters);
   }
 
   /**
@@ -74,6 +66,12 @@ export class OrderService {
    * Create a new order, calculate totals, and update linked structures.
    */
   static async createOrder(input: CreateOrderInput, staffId: number | null): Promise<string> {
+    if (!['CASH', 'UPI', 'CARD'].includes(input.paymentMethod)) {
+      throw ApiError.badRequest(
+        'A valid payment method (CASH, UPI, or CARD) is required for every order',
+      );
+    }
+
     const orderId = generateUUID();
     const tokenNumber = generateTokenNumber();
 
@@ -149,10 +147,15 @@ export class OrderService {
       throw ApiError.notFound('Order not found');
     }
 
-    await OrderModel.updateStatus(id, status);
+    const nextPaymentStatus =
+      status === 'CANCELLED' && order.payment_status === 'PAID'
+        ? 'REFUNDED'
+        : undefined;
 
-    // If order completes, flush table occupancy bill to 0 and set AVAILABLE
-    if (status === 'COMPLETED' && order.table_id) {
+    await OrderModel.updateStatus(id, status, nextPaymentStatus);
+
+    // If order completes or is cancelled, flush table occupancy bill to 0 and set AVAILABLE
+    if ((status === 'COMPLETED' || status === 'CANCELLED') && order.table_id) {
       await TableModel.update(order.table_id, {
         status:         'AVAILABLE',
         current_bill:   0.00,
@@ -181,8 +184,8 @@ export class OrderService {
       payment_status: input.paymentStatus,
     });
 
-    // Asynchronously update customer stats on payment completion
-    if (order.customer_id && input.paymentStatus === 'PAID') {
+    // Asynchronously update customer stats only when transitioning to PAID
+    if (order.customer_id && order.payment_status !== 'PAID' && input.paymentStatus === 'PAID') {
       CustomerModel.findById(order.customer_id)
         .then(async (customer) => {
           if (customer) {

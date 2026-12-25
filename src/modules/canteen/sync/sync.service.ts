@@ -41,14 +41,28 @@ export class SyncService {
       logger.info(`[Sync] ${result.status.toUpperCase()} ${result.action} (${result.clientId})`);
     }
 
-    // Phase 2: Process all UPDATE/PATCH actions in parallel (no dependencies)
-    const updateResults = await Promise.all(
-      updates.map(async (action) => {
-        const result = await SyncModel.processAction(action);
-        logger.info(`[Sync] ${result.status.toUpperCase()} ${result.action} (${result.clientId})`);
-        return result;
+    // Phase 2: Group UPDATE/PATCH actions by target record ID so mutations to
+    // the same record execute chronologically while distinct records run in parallel.
+    const groupedUpdates = new Map<string, SyncActionEntry[]>();
+    for (const action of updates) {
+      const targetId = String((action.payload as Record<string, unknown>)?.id ?? action.clientId);
+      const list = groupedUpdates.get(targetId) ?? [];
+      list.push(action);
+      groupedUpdates.set(targetId, list);
+    }
+
+    const updateGroups = await Promise.all(
+      Array.from(groupedUpdates.values()).map(async (group) => {
+        const groupResults: SyncActionResult[] = [];
+        for (const action of group) {
+          const result = await SyncModel.processAction(action);
+          groupResults.push(result);
+          logger.info(`[Sync] ${result.status.toUpperCase()} ${result.action} (${result.clientId})`);
+        }
+        return groupResults;
       })
     );
+    const updateResults = updateGroups.flat();
 
     const results = [...createResults, ...updateResults];
 
